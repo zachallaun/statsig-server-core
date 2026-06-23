@@ -1,17 +1,17 @@
 use std::{
     borrow::Cow,
-    collections::{hash_map::Entry, HashMap},
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::Write,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use ahash::AHashMap;
+use dashmap::DashMap;
 use lazy_static::lazy_static;
 use memmap2::Mmap;
 use ouroboros::self_referencing;
-use parking_lot::Mutex;
 use rkyv::{
     collections::swiss_table::ArchivedHashMap, string::ArchivedString, Archive,
     Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
@@ -26,7 +26,7 @@ use crate::{
     },
     hashing,
     interned_string::{InternedString, InternedStringValue},
-    log_d, log_e, log_w,
+    log_d, log_e,
     networking::ResponseData,
     observability::ops_stats::OpsStatsForInstance,
     specs_response::{
@@ -43,7 +43,7 @@ static IMMORTAL_DATA: OnceLock<ImmortalData> = OnceLock::new();
 static MMAP_DATA: OnceLock<LoadedMmapData> = OnceLock::new();
 
 lazy_static! {
-    static ref MUTABLE_DATA: Mutex<MutableData> = Mutex::new(MutableData::default());
+    static ref MUTABLE_DATA: MutableData = MutableData::default();
 }
 
 #[derive(Default, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -79,9 +79,9 @@ struct ImmortalData {
 }
 #[derive(Default)]
 struct MutableData {
-    strings: AHashMap<u64, Arc<String>>,
-    returnables: AHashMap<u64, Arc<HashMap<String, RkyvValue>>>,
-    evaluator_values: AHashMap<u64, Arc<MemoizedEvaluatorValue>>,
+    strings: DashMap<u64, Arc<String>>,
+    returnables: DashMap<u64, Arc<HashMap<String, RkyvValue>>>,
+    evaluator_values: DashMap<u64, Arc<MemoizedEvaluatorValue>>,
 }
 
 pub trait Internable: Sized {
@@ -231,9 +231,7 @@ impl InternedStore {
     }
 
     pub fn replace_evaluator_value(hash: u64, evaluator_value: Arc<MemoizedEvaluatorValue>) {
-        let old = use_mutable_data("replace_evaluator_value", |data| {
-            data.evaluator_values.insert(hash, evaluator_value)
-        });
+        let old = MUTABLE_DATA.evaluator_values.insert(hash, evaluator_value);
         drop(old);
     }
 
@@ -298,23 +296,17 @@ impl InternedStore {
     }
 
     pub fn release_returnable(hash: u64) {
-        let ptr = use_mutable_data("release_returnable", |data| {
-            try_release_entry(&mut data.returnables, hash)
-        });
+        let ptr = try_release_entry(&MUTABLE_DATA.returnables, hash);
         drop(ptr);
     }
 
     pub fn release_string(hash: u64) {
-        let ptr = use_mutable_data("release_string", |data| {
-            try_release_entry(&mut data.strings, hash)
-        });
+        let ptr = try_release_entry(&MUTABLE_DATA.strings, hash);
         drop(ptr);
     }
 
     pub fn release_evaluator_value(hash: u64) {
-        let ptr = use_mutable_data("release_eval_value", |data| {
-            try_release_entry(&mut data.evaluator_values, hash)
-        });
+        let ptr = try_release_entry(&MUTABLE_DATA.evaluator_values, hash);
         drop(ptr);
     }
 
@@ -324,14 +316,11 @@ impl InternedStore {
         /* returnables */ usize,
         /* evaluator values */ usize,
     ) {
-        match MUTABLE_DATA.try_lock() {
-            Some(memo) => (
-                memo.strings.len(),
-                memo.returnables.len(),
-                memo.evaluator_values.len(),
-            ),
-            None => (0, 0, 0),
-        }
+        (
+            MUTABLE_DATA.strings.len(),
+            MUTABLE_DATA.returnables.len(),
+            MUTABLE_DATA.evaluator_values.len(),
+        )
     }
 }
 
@@ -378,20 +367,17 @@ fn get_string_from_shared(hash: u64) -> Option<&'static str> {
 }
 
 fn get_string_from_local<T: ToString>(hash: u64, value: T) -> Arc<String> {
-    let result = use_mutable_data("intern_string", |data| {
-        if let Some(string) = data.strings.get(&hash) {
-            return Some(string.clone());
-        }
+    // Fast path: a sharded read for an already-interned string (the common case
+    // on the eval hot path). No global lock, so concurrent readers scale.
+    if let Some(existing) = MUTABLE_DATA.strings.get(&hash) {
+        return existing.clone();
+    }
 
-        let ptr = Arc::new(value.to_string());
-        data.strings.insert(hash, ptr.clone());
-        Some(ptr)
-    });
-
-    result.unwrap_or_else(|| {
-        log_w!(TAG, "Failed to get string from local");
-        Arc::new(value.to_string())
-    })
+    MUTABLE_DATA
+        .strings
+        .entry(hash)
+        .or_insert_with(|| Arc::new(value.to_string()))
+        .clone()
 }
 
 // ------------------------------------------------------------------------------- [ Returnable ]
@@ -414,16 +400,8 @@ fn get_returnable_from_shared(hash: u64) -> Option<&'static HashMap<String, Rkyv
 }
 
 fn get_returnable_from_local(hash: u64, value: Cow<RawValue>) -> Arc<HashMap<String, RkyvValue>> {
-    let result = use_mutable_data("intern_returnable", |data| {
-        if let Some(returnable) = data.returnables.get(&hash) {
-            return Some(returnable.clone());
-        }
-
-        None
-    });
-
-    if let Some(returnable) = result {
-        return returnable;
+    if let Some(returnable) = MUTABLE_DATA.returnables.get(&hash) {
+        return returnable.clone();
     }
 
     let owned: HashMap<String, RkyvValue> = match serde_json::from_str(value.get()) {
@@ -434,14 +412,12 @@ fn get_returnable_from_local(hash: u64, value: Cow<RawValue>) -> Arc<HashMap<Str
         }
     };
 
-    let ptr = Arc::new(owned);
-
-    use_mutable_data("intern_returnable", |data| {
-        data.returnables.insert(hash, ptr.clone());
-        Some(())
-    });
-
-    ptr
+    // entry() resolves any race with a concurrent insert of the same key.
+    MUTABLE_DATA
+        .returnables
+        .entry(hash)
+        .or_insert_with(|| Arc::new(owned))
+        .clone()
 }
 
 // ------------------------------------------------------------------------------- [ Evaluator Value ]
@@ -457,86 +433,62 @@ fn get_evaluator_value_from_local(
     hash: u64,
     value: Cow<'_, RawValue>,
 ) -> Arc<MemoizedEvaluatorValue> {
-    let result = use_mutable_data("eval_value_lookup", |data| {
-        if let Some(evaluator_value) = data.evaluator_values.get(&hash) {
-            return Some(evaluator_value.clone());
-        }
-
-        None
-    });
-
-    if let Some(evaluator_value) = result {
-        return evaluator_value;
+    if let Some(evaluator_value) = MUTABLE_DATA.evaluator_values.get(&hash) {
+        return evaluator_value.clone();
     }
 
-    // intentinonally done across two locks to avoid deadlock with InternedString creation
+    // Built outside the map insert to avoid re-entrancy with InternedString
+    // creation that can happen inside from_raw_value.
     let ptr = Arc::new(MemoizedEvaluatorValue::from_raw_value(value));
-    let _ = use_mutable_data("intern_evaluator_value", |data| {
-        data.evaluator_values.insert(hash, ptr.clone());
-        Some(())
-    });
-
-    ptr
+    MUTABLE_DATA
+        .evaluator_values
+        .entry(hash)
+        .or_insert_with(|| ptr.clone())
+        .clone()
 }
 
 // ------------------------------------------------------------------------------- [ Helpers ]
 
-fn try_release_entry<T>(data: &mut AHashMap<u64, Arc<T>>, hash: u64) -> Option<Arc<T>> {
-    let found = match data.entry(hash) {
-        Entry::Occupied(entry) => entry,
-        Entry::Vacant(_) => return None,
-    };
-
-    let strong_count = Arc::strong_count(found.get());
-    if strong_count == 1 {
-        let value = found.remove();
-        // return the value so it isn't dropped while holding the lock
-        return Some(value);
-    }
-
-    None
+/// Remove an entry only if this store holds the last strong reference, returning
+/// the freed `Arc` so it is dropped by the caller (outside the shard guard).
+/// `remove_if` evaluates the predicate while holding the shard write lock, so the
+/// strong-count check and removal are atomic with respect to other shard ops.
+fn try_release_entry<T>(map: &DashMap<u64, Arc<T>>, hash: u64) -> Option<Arc<T>> {
+    map.remove_if(&hash, |_hash, value| Arc::strong_count(value) == 1)
+        .map(|(_hash, value)| value)
 }
 
-fn use_mutable_data<T>(reason: &str, f: impl FnOnce(&mut MutableData) -> Option<T>) -> Option<T> {
-    let mut data = match MUTABLE_DATA.try_lock_for(Duration::from_secs(5)) {
-        Some(data) => data,
-        None => {
-            #[cfg(test)]
-            panic!("Failed to acquire lock for mutable data ({reason})");
-
-            #[cfg(not(test))]
-            {
-                log_e!(TAG, "Failed to acquire lock for mutable data ({reason})");
-                return None;
-            }
-        }
-    };
-
-    f(&mut data)
+/// Drain a sharded map into an owned vector, removing every entry. Used by the
+/// (opt-in) preload/freeze paths to move the mutable tier into the immortal or
+/// mmap tier. Not on the hot path.
+fn drain_dashmap<T>(map: &DashMap<u64, Arc<T>>) -> Vec<(u64, Arc<T>)> {
+    let keys: Vec<u64> = map.iter().map(|entry| *entry.key()).collect();
+    keys.into_iter()
+        .filter_map(|hash| map.remove(&hash))
+        .collect()
 }
 
 fn mutable_to_immortal(
     specs_responses: Vec<SpecsResponseFull>,
 ) -> Result<ImmortalData, StatsigErr> {
-    let mutable_data: MutableData = {
-        let mut mutable_data_lock = MUTABLE_DATA.lock();
-        std::mem::take(&mut *mutable_data_lock)
-    };
+    let strings = drain_dashmap(&MUTABLE_DATA.strings);
+    let returnables = drain_dashmap(&MUTABLE_DATA.returnables);
+    let evaluator_values = drain_dashmap(&MUTABLE_DATA.evaluator_values);
     let mut immortal = ImmortalData::default();
 
-    for (hash, arc) in mutable_data.strings.into_iter() {
+    for (hash, arc) in strings.into_iter() {
         let raw = Arc::into_raw(arc);
         let leaked: &'static str = unsafe { &*raw };
         immortal.strings.insert(hash, leaked);
     }
 
-    for (hash, returnable) in mutable_data.returnables.into_iter() {
+    for (hash, returnable) in returnables.into_iter() {
         let raw_returnable = Arc::into_raw(returnable);
         let leaked = unsafe { &*raw_returnable };
         immortal.returnables.insert(hash, leaked);
     }
 
-    for (hash, evaluator_value) in mutable_data.evaluator_values.into_iter() {
+    for (hash, evaluator_value) in evaluator_values.into_iter() {
         let raw_evaluator_value = Arc::into_raw(evaluator_value);
         let leaked = unsafe { &*raw_evaluator_value };
         immortal.evaluator_values.insert(hash, leaked);
@@ -552,18 +504,16 @@ fn mutable_to_immortal(
 }
 
 fn mutable_to_mmap_data(specs_responses: Vec<SpecsResponseFull>) -> Result<MmapData, StatsigErr> {
-    let mutable_data: MutableData = {
-        let mut mutable_data_lock = MUTABLE_DATA.lock();
-        std::mem::take(&mut *mutable_data_lock)
-    };
+    let strings = drain_dashmap(&MUTABLE_DATA.strings);
+    let returnables = drain_dashmap(&MUTABLE_DATA.returnables);
     let mut mmap_data = MmapData::default();
 
-    for (hash, arc) in mutable_data.strings.into_iter() {
+    for (hash, arc) in strings.into_iter() {
         let taken = arc.to_string();
         mmap_data.strings.insert(hash, taken);
     }
 
-    for (hash, returnable) in mutable_data.returnables.into_iter() {
+    for (hash, returnable) in returnables.into_iter() {
         let taken: HashMap<String, RkyvValue> = returnable.as_ref().clone();
         mmap_data.returnables.insert(hash, taken);
     }
